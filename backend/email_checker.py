@@ -122,11 +122,17 @@ def _fetch_headers(mail, folder, limit=800, since_date=None):
                 msg = email.message_from_bytes(item[1])
             except Exception:
                 continue
+            try:
+                dt = parsedate_to_datetime(msg.get("Date", ""))
+                date_iso = dt.astimezone().replace(tzinfo=None).replace(microsecond=0).isoformat()
+            except Exception:
+                date_iso = ""
             results.append({
                 "seq": seq,
                 "folder": folder,
                 "subject": _decode(msg.get("Subject", "")),
                 "sender": _decode(msg.get("From", "")),
+                "date": date_iso,
             })
     results.reverse()  # 最新（序号）在前
     return results
@@ -206,8 +212,9 @@ def ai_detect_time(subject, body):
         "要求：\n"
         "1. 有具体时间（如笔试/面试开始时间），输出类似「2026年10月31日（周六）上午9:30」。\n"
         "2. 是截止时间（如需在某个时间前完成测评/面试），输出类似「2026-10-08 23:59 前完成」。\n"
-        "3. 只回复这一句话，不要任何解释。\n"
-        "4. 邮件里没有明确时间，就回复「无」。\n\n"
+        "3. 「请在X前回复是否参加/确认/放弃」这类回复截止时间，不是考试/面试时间，不要提取。\n"
+        "4. 只回复这一句话，不要任何解释。\n"
+        "5. 邮件里没有明确时间，就回复「无」。\n\n"
         f"主题：{subject}\n"
         f"正文（前 1000 字）：{body[:1000]}"
     )
@@ -226,6 +233,13 @@ def ai_detect_time(subject, body):
     if answer in ("无", "无。", "无时间", "无明确时间", "无明确时间。"):
         return ""
     return answer
+
+
+def _parse_time(stage, matched):
+    """解析某阶段时间；非考试/面试/测评类阶段返回空串。"""
+    if stage in SCHEDULED_STAGES:
+        return ai_detect_time(matched["subject"], matched["body"])
+    return ""
 
 
 RECRUITMENT_KEYWORDS = ["招聘", "校招", "校园", "测评", "笔试", "面试", "简历", "应聘", "offer", "Offer", "OFFER", "录用", "人才", "遗憾", "未通过", "不合适"]
@@ -282,6 +296,14 @@ def _build_matcher(companies):
     return matches
 
 
+def _specific_name(email, base_name):
+    """若邮件主题/发件人里出现「base_name + XX分行/支行」更具体的机构名，返回它；否则空串。
+    用于把同一公司的不同分行（如中国银行深圳分行 / 珠海横琴分行）拆成独立记录。"""
+    hay = email["subject"] + " " + email["sender"]
+    m = re.search(re.escape(base_name) + r"([一-龥]{1,20}?(?:分行|支行))", hay)
+    return (base_name + m.group(1)) if m else ""
+
+
 def _fetch_account_emails(account, since_date=None):
     mail = _connect(account)
     try:
@@ -321,14 +343,41 @@ def poll_and_update():
     updated = []
     companies = db.list_companies()
     matches = _build_matcher(companies)
+
+    # 识别并创建缺失的「分行/支行」公司（如「中国银行深圳市分行」），
+    # 让不同分行的邮件各自独立成行，不再塞进同一家总公司。
+    name_set = {c["name"] for c in companies}
+    created_new = False
+    for e in emails:
+        hay = e["subject"] + " " + e["sender"] + " " + e["body"]
+        for c in companies:
+            if not matches(c["name"], hay):
+                continue
+            specific = _specific_name(e, c["name"])
+            if specific and specific != c["name"] and specific not in name_set:
+                nc = db.create_company(specific)
+                # 起点设为「已投递后等待」，避免被主循环当「待投递」跳过
+                db.set_history(nc["id"], ["已投递"])
+                db.set_stage(nc["id"], "等待")
+                name_set.add(specific)
+                created_new = True
+    if created_new:
+        companies = db.list_companies()
+        matches = _build_matcher(companies)
+
     for c in companies:
         if c["stage"] == "待投递":
             continue  # 还没投递，邮件不推进
         matched_list = []
         for e in emails:  # 最新在前，收集所有匹配该企业的邮件
             hay = e["subject"] + " " + e["sender"] + " " + e["body"]
-            if matches(c["name"], hay):
-                matched_list.append(e)
+            if not matches(c["name"], hay):
+                continue
+            # 分行分流：邮件提到更具体的分行，归分行公司处理，不归总公司
+            specific = _specific_name(e, c["name"])
+            if specific and specific != c["name"]:
+                continue
+            matched_list.append(e)
         if not matched_list:
             continue
         # 优先：找能通过关键词判定阶段的邮件（最新优先，跳过验证码等无关邮件）
@@ -362,26 +411,39 @@ def poll_and_update():
                 updated.append({"id": c["id"], "name": c["name"], "stage": stage})
                 print(f"[email] {c['name']} → {stage}（{matched['subject']}）")
             continue
-        # 里程碑：已完成的（在历史里）跳过，防止回退
+        # 里程碑：已完成的（在历史里）默认跳过，防止回退
         history = json.loads(c.get("history") or "[]")
         if stage in history:
+            # 只有当命中的邮件比「本企业最近处理过的那封」更新时，才重新激活；
+            # 否则是已处理过的旧邮件（用户已点「已完成」），跳过，避免回退。
+            email_date = matched.get("date") or ""
+            if (c["stage"] == "等待" and history and history[-1] == stage
+                    and email_date and email_date > (c.get("last_email_at") or "")):
+                history = history[:-1]
+                db.set_history(c["id"], history)
+                db.set_stage(c["id"], stage)
+                db.set_last_email_at(c["id"], email_date)
+                time_text = _parse_time(stage, matched)
+                db.set_stage_time(c["id"], time_text)
+                if time_text:
+                    db.set_stage_time_locked(c["id"], 1)
+                updated.append({"id": c["id"], "name": c["name"], "stage": stage, "time": time_text})
+                print(f"[email] {c['name']} 重新激活 {stage}：{time_text or '无'}（{matched['subject']}）")
             continue
         if stage != c["stage"]:
             db.set_stage(c["id"], stage)
-            if not c.get("stage_time_locked"):
-                if stage in SCHEDULED_STAGES:
-                    time_text = ai_detect_time(matched["subject"], matched["body"])
-                    db.set_stage_time(c["id"], time_text)
-                    if time_text:
-                        db.set_stage_time_locked(c["id"], 1)  # 更新后默认订住
-                else:
-                    db.set_stage_time(c["id"], "")
+            db.set_last_email_at(c["id"], matched.get("date") or "")
+            # 进入新阶段：旧「订住」只针对上一阶段，这里重新解析新阶段时间并订住
+            time_text = _parse_time(stage, matched)
+            db.set_stage_time(c["id"], time_text)
+            db.set_stage_time_locked(c["id"], 1 if time_text else 0)
             updated.append({"id": c["id"], "name": c["name"], "stage": stage})
             print(f"[email] {c['name']} → {stage}（{matched['subject']}）")
         elif stage in SCHEDULED_STAGES and not c.get("stage_time_locked"):
-            # 阶段没变但未订住：取消订住后重新检测时，重新解析并更新时间，更新后订住
-            time_text = ai_detect_time(matched["subject"], matched["body"])
+            # 阶段没变但未订住：重新解析时间并订住
+            time_text = _parse_time(stage, matched)
             db.set_stage_time(c["id"], time_text)
+            db.set_last_email_at(c["id"], matched.get("date") or "")
             if time_text:
                 db.set_stage_time_locked(c["id"], 1)
             updated.append({"id": c["id"], "name": c["name"], "stage": stage, "time": time_text})

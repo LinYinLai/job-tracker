@@ -19,7 +19,8 @@ BACKEND = Path(__file__).resolve().parent
 ROOT = BACKEND.parent
 
 CODE_FILES = ["app.py", "config.py", "db.py", "email_checker.py", "ai_assistant.py",
-              "resume_store.py", "settings_store.py", "job_pool.py", "seed_demo.py"]
+              "resume_store.py", "settings_store.py", "job_pool.py", "seed_demo.py",
+              "agent.py", "tools.py"]
 FRONTEND_FILES = ["index.html", "widget.html"]
 DEMO_DATA_FILES = ["tasks.db", "jobs.json", "resumes.json"]  # 不含 settings.json
 

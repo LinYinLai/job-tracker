@@ -239,6 +239,7 @@
       <div class="widget__actions">
         <button class="btn btn--primary" id="btn-new">+📝</button>
         <button class="btn btn--ghost" id="btn-check">📬</button>
+        <button class="btn btn--ghost" id="btn-agent" title="AI Agent 助手">🤖</button>
         <button class="btn btn--ghost" id="btn-min" title="最小化">─</button>
         <button class="btn btn--ghost" id="btn-close" title="关闭">✕</button>
       </div>
@@ -513,6 +514,26 @@
   </div>
 </div>
 
+<!-- AI Agent 聊天弹窗 -->
+<div class="modal" id="agent-modal" style="z-index: 50;">
+  <div class="modal__box" style="width: 580px; max-width: 94vw; max-height: 88vh; display: flex; flex-direction: column;">
+    <div class="modal__title">🤖 秋招 Agent</div>
+    <div id="agent-chat" style="overflow-y: auto; font-size: 13px; line-height: 1.7; color: var(--ink); background: var(--well); border-radius: 8px; padding: 14px; flex: 1; min-height: 300px;"></div>
+    <div id="agent-presets" style="display:none; flex-wrap:wrap; gap:6px; margin-top:8px;">
+      <button class="mini mini--ghost" data-preset="帮我看看有哪些岗位快截止了">🔴 快截止岗位</button>
+      <button class="mini mini--ghost" data-preset="帮我推荐几个 AI 产品岗">💡 推荐AI产品岗</button>
+      <button class="mini mini--ghost" data-preset="帮我生成这周的周报">📊 生成周报</button>
+    </div>
+    <div style="display: flex; gap: 8px; margin-top: 10px;">
+      <input type="text" id="agent-input" placeholder="例如：帮我看看哪些岗位快截止了" style="flex: 1; background: var(--well); border: 1px solid var(--frame-edge); border-radius: 8px; color: var(--ink); font-family: var(--font); font-size: 13px; padding: 9px 10px; outline: none;">
+      <button class="btn btn--primary" id="agent-send">发送</button>
+    </div>
+    <div class="modal__actions" style="margin-top: 8px;">
+      <button class="btn btn--ghost" id="agent-close">关闭</button>
+    </div>
+  </div>
+</div>
+
 <input type="file" id="import-file" accept=".xlsx,.xls" hidden>
 <input type="file" id="resume-pdf-file" accept=".pdf" hidden>
 
@@ -735,7 +756,7 @@
     }
   });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closeCreate(); document.getElementById('detail-modal').classList.remove('is-open'); document.getElementById('result-modal').classList.remove('is-open'); document.getElementById('resume-detail-modal').classList.remove('is-open'); document.getElementById('email-modal').classList.remove('is-open'); }
+    if (e.key === 'Escape') { closeCreate(); document.getElementById('detail-modal').classList.remove('is-open'); document.getElementById('result-modal').classList.remove('is-open'); document.getElementById('resume-detail-modal').classList.remove('is-open'); document.getElementById('email-modal').classList.remove('is-open'); document.getElementById('agent-modal').classList.remove('is-open'); }
   });
 
   // 公司详情
@@ -866,6 +887,53 @@
     showResult('AI 面试准备', api(`/api/companies/${detailId}/prep`, { method: 'POST' }));
   });
   document.getElementById('result-close').addEventListener('click', () => document.getElementById('result-modal').classList.remove('is-open'));
+
+  // AI Agent 聊天
+  document.getElementById('btn-agent').addEventListener('click', () => {
+    document.getElementById('agent-modal').classList.add('is-open');
+    document.getElementById('agent-presets').style.display = IS_DEMO ? 'flex' : 'none';
+    const chat = document.getElementById('agent-chat');
+    if (!chat.dataset.inited) {
+      chat.dataset.inited = '1';
+      chat.innerHTML = IS_DEMO
+        ? '<div style="color:var(--muted);">演示模式：Agent 结果为预生成缓存。点下面按钮或直接输入试试。</div>'
+        : '<div style="color:var(--muted);">我是秋招 Agent，能查进度、检测邮箱、智能选岗、生成周报、起草求职邮件。试试：「帮我看看有哪些岗位快截止了」</div>';
+    }
+  });
+  document.getElementById('agent-close').addEventListener('click', () => document.getElementById('agent-modal').classList.remove('is-open'));
+
+  async function agentSend() {
+    const input = document.getElementById('agent-input');
+    const msg = input.value.trim();
+    if (!msg) return;
+    const chat = document.getElementById('agent-chat');
+    chat.insertAdjacentHTML('beforeend', `<div style="text-align:right;margin:6px 0;"><span style="background:var(--well);border:1px solid var(--frame-edge);border-radius:8px;padding:4px 10px;display:inline-block;">${esc(msg)}</span></div>`);
+    input.value = '';
+    const loadingId = 'agent-loading';
+    chat.insertAdjacentHTML('beforeend', `<div id="${loadingId}" style="color:var(--muted);margin:6px 0;">Agent 思考中…</div>`);
+    chat.scrollTop = chat.scrollHeight;
+    let res;
+    try {
+      res = await api('/api/agent', { method: 'POST', body: JSON.stringify({ message: msg }) });
+    } catch (e) {
+      document.getElementById(loadingId)?.remove();
+      chat.insertAdjacentHTML('beforeend', '<div style="margin:6px 0;">Agent 出错了，请稍后再试</div>');
+      chat.scrollTop = chat.scrollHeight;
+      return;
+    }
+    document.getElementById(loadingId)?.remove();
+    const tools = (res.tool_log || []).map(t => `<div style="font-size:11px;color:var(--muted);margin:2px 0;">🔧 调用 ${esc(t.tool)}</div>`).join('');
+    chat.insertAdjacentHTML('beforeend', `<div style="margin:6px 0;">${tools}<div>${md(res.reply)}</div></div>`);
+    chat.scrollTop = chat.scrollHeight;
+  }
+  document.getElementById('agent-send').addEventListener('click', agentSend);
+  document.getElementById('agent-input').addEventListener('keydown', e => { if (e.key === 'Enter') agentSend(); });
+  document.querySelectorAll('#agent-presets [data-preset]').forEach(b => {
+    b.addEventListener('click', () => {
+      document.getElementById('agent-input').value = b.dataset.preset;
+      agentSend();
+    });
+  });
 
   // Tab 切换 + 周报面板
   let weeklyGenerated = false;
@@ -1385,8 +1453,10 @@
   document.getElementById('widget-date').textContent = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 · ${weekdays[now.getDay()]}`;
 
   // 演示模式横幅（/api/settings 返回 demo:true 时显示）
+  let IS_DEMO = false;
   fetch('/api/settings').then(r => r.json()).then(s => {
     if (s && s.demo) {
+      IS_DEMO = true;
       const b = document.createElement('div');
       b.className = 'demo-banner';
       b.textContent = '演示模式 · 数据为虚构 Demo，AI 结果为预生成缓存';

@@ -132,6 +132,20 @@ def set_stage_time_locked(cid, val):
     conn.close()
 
 
+def set_history(cid, history):
+    conn = _conn()
+    conn.execute("UPDATE companies SET history=? WHERE id=?", (json.dumps(history, ensure_ascii=False), cid))
+    conn.commit()
+    conn.close()
+
+
+def set_last_email_at(cid, date):
+    conn = _conn()
+    conn.execute("UPDATE companies SET last_email_at=? WHERE id=?", (date, cid))
+    conn.commit()
+    conn.close()
+
+
 def set_portfolio(cid, val):
     conn = _conn()
     conn.execute("UPDATE companies SET portfolio=? WHERE id=?", (1 if val else 0, cid))

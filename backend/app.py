@@ -20,6 +20,7 @@ import ai_assistant
 import resume_store
 import settings_store
 import job_pool
+import agent
 
 app = Flask(__name__, static_folder=str(config.BASE_DIR / "frontend"), static_url_path="")
 db.init_db()
@@ -80,44 +81,65 @@ def with_zone(c):
 
 
 def parse_excel(file_storage):
-    """解析 Excel，只取 3 列：企业名称 / 岗位 / 投递网址。返回 [{name, position, url}]。"""
+    """解析 Excel（可含多工作表），取 企业名称 / 岗位 / 投递网址 三列，跨表合并去重。
+    跳过标题含「过期」的工作表；同公司多岗位合并成一条，岗位名用「、」连起来。返回 [{name, position, url}]。"""
     wb = openpyxl.load_workbook(io.BytesIO(file_storage.read()), read_only=True, data_only=True)
-    ws = wb.active
-    rows = list(ws.iter_rows(values_only=True))
+    name_keys = ["公司名称", "企业名称", "单位名称", "公司", "名称", "name", "Name"]
+    pos_keys = ["岗位", "职位", "position", "Position", "job", "Job"]
+    url_keys = ["网址", "链接", "url", "URL", "link", "Link", "http"]
+
+    def _match(keys, h):
+        # 双向包含：既支持「公司名称」列头，也支持更简短的「公司」列头
+        return any(k in h or h in k for k in keys)
+
+    merged = {}  # name -> {name, position, url}
+    for ws in wb.worksheets:
+        if "过期" in ws.title:
+            continue
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            continue
+        header = [str(h).strip() if h is not None else "" for h in rows[0]]
+        name_col = position_col = url_col = None
+        for i, h in enumerate(header):
+            if name_col is None and _match(name_keys, h):
+                name_col = i
+            elif position_col is None and _match(pos_keys, h):
+                position_col = i
+            elif url_col is None and _match(url_keys, h):
+                url_col = i
+        # 兜底：只补缺失列，不覆盖已识别到的列
+        if name_col is None:
+            name_col = 0
+        if position_col is None:
+            position_col = 1
+        if url_col is None:
+            url_col = 2
+
+        def cell(row, idx):
+            if idx is not None and idx < len(row) and row[idx] is not None:
+                v = str(row[idx]).strip()
+                return "" if v.lower() in ("none", "null") else v
+            return ""
+
+        for row in rows[1:]:
+            if not row:
+                continue
+            name = cell(row, name_col)
+            if not name:
+                continue
+            position = cell(row, position_col)
+            url = cell(row, url_col)
+            if name in merged:
+                # 同公司多岗位：合并岗位名（去重），链接取第一个非空
+                if position and position not in merged[name]["position"]:
+                    merged[name]["position"] = (merged[name]["position"] + "、" + position) if merged[name]["position"] else position
+                if url and not merged[name]["url"]:
+                    merged[name]["url"] = url
+            else:
+                merged[name] = {"name": name, "position": position, "url": url}
     wb.close()
-    if not rows:
-        return []
-    header = [str(h).strip() if h is not None else "" for h in rows[0]]
-    name_col = position_col = url_col = None
-    for i, h in enumerate(header):
-        if name_col is None and any(k in h for k in ["公司名称", "企业名称", "单位名称", "名称", "name", "Name"]):
-            name_col = i
-        elif position_col is None and any(k in h for k in ["岗位", "职位", "position", "Position", "job", "Job"]):
-            position_col = i
-        elif url_col is None and any(k in h for k in ["网址", "链接", "url", "URL", "link", "Link", "http"]):
-            url_col = i
-    if name_col is None:
-        name_col, position_col, url_col = 0, 1, 2
-    if position_col is None:
-        position_col = 1
-    if url_col is None:
-        url_col = 2
-
-    def cell(row, idx):
-        if idx is not None and idx < len(row) and row[idx] is not None:
-            v = str(row[idx]).strip()
-            return "" if v.lower() in ("none", "null") else v
-        return ""
-
-    companies = []
-    for row in rows[1:]:
-        if not row:
-            continue
-        name = cell(row, name_col)
-        if not name:
-            continue
-        companies.append({"name": name, "position": cell(row, position_col), "url": cell(row, url_col)})
-    return companies
+    return list(merged.values())
 
 
 @app.get("/api/companies")
@@ -218,6 +240,19 @@ def check_email():
         _LAST_CHECK_EMAIL = now
     updated = email_checker.poll_and_update()
     return jsonify({"updated": updated, "last_check": settings_store.get_last_email_check()})
+
+
+@app.post("/api/agent")
+def agent_chat():
+    data = request.get_json(silent=True) or {}
+    msg = (data.get("message") or "").strip()
+    if not msg:
+        return jsonify({"error": "请输入内容"}), 400
+    try:
+        reply, tool_log = agent.run(msg)
+        return jsonify({"reply": reply, "tool_log": tool_log})
+    except Exception as e:
+        return jsonify({"error": f"Agent 出错：{e}"}), 500
 
 
 @app.post("/api/companies/<int:cid>/prep")
